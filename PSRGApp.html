@@ -14,6 +14,9 @@
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="theme-color" content="#1b3022">
 
+    <!-- Offline app shell -->
+    <link rel="manifest" href="manifest.json">
+
     <title>Pappy Squatch Logger</title>
     
     <!-- Leaflet CSS -->
@@ -240,6 +243,10 @@
             position: absolute; top: 10px; right: 10px; background: rgba(0,0,0,0.6); color: white; border: none; border-radius: 50%; width: 30px; height: 30px; font-size: 16px; display: flex; align-items: center; justify-content: center; backdrop-filter: blur(4px);
         }
 
+        /* --- AUDIO RECORDING UI --- */
+        #audioPreview { width: 100%; }
+        .rec-timer { font-variant-numeric: tabular-nums; }
+
         /* --- BOTTOM NAVIGATION BAR --- */
         .bottom-nav {
             background-color: var(--nav-bg);
@@ -303,9 +310,12 @@
         }
         
         .log-notes { font-size: 0.9rem; line-height: 1.4; color: var(--text-color); margin-bottom: 10px; }
+        .log-audio { margin-top: 10px; }
+        .log-audio audio { width: 100%; }
         .log-actions { display: flex; gap: 8px; margin-top: 15px; border-top: 1px solid var(--border-color); padding-top: 10px; }
         .log-actions button, .log-actions a { flex: 1; padding: 8px; font-size: 0.85rem; border-radius: 6px; text-align: center; text-decoration: none; font-weight: 600;}
         .btn-sm-delete { background: var(--danger-color); color: white; border: none; }
+        .btn-sm-edit { background: var(--accent-color); color: white; border: none; }
         .btn-sm-map { background: #3b82f6; color: white; border: none; }
 
         /* Custom Photo Map Pin */
@@ -365,13 +375,14 @@
                         <option value="JOSH">Josh</option>
                         <option value="KYLE">Kyle</option>
                         <option value="WILLIAM">William</option>
+                        <option value="KAYLEE">Kaylee</option>
                         <option value="MILO">Milo</option>
-                         <option value="Chloë">Chloë</option>
+                        <option value="CHLOE">Chloë</option>
                     </select>
                 </div>
                 <div class="input-row">
                     <label>Case ID #</label>
-                   <input type="number" id="caseId" required placeholder="001">
+                   <input type="text" id="caseId" required placeholder="001" inputmode="numeric" pattern="[0-9]*">
                 </div>
                 <div class="input-row">
                     <label>Date/Time</label>
@@ -467,7 +478,17 @@
                 <button type="button" id="removePhotoBtn" class="remove-photo-badge">✕</button>
             </div>
 
-            <button type="submit" class="btn" style="margin-top: 25px;">💾 Save Case Record</button>
+            <div class="section-title">Audio</div>
+            <div class="card" id="audioSection">
+                <button type="button" id="recordBtn" class="btn btn-outline">🎙️ Record Audio</button>
+                <button type="button" id="stopRecordBtn" class="btn btn-danger hidden">⏹ Stop Recording (<span id="recTimer" class="rec-timer">0:00</span>)</button>
+                <div id="audioPreviewWrap" class="hidden" style="margin-top:10px;">
+                    <audio id="audioPreview" controls></audio>
+                    <button type="button" id="removeAudioBtn" class="btn btn-outline" style="margin-top:8px;">Remove Audio</button>
+                </div>
+            </div>
+
+            <button type="submit" id="submitBtn" class="btn" style="margin-top: 25px;">💾 Save Case Record</button>
             <div class="spacer-bottom"></div>
         </form>
     </main>
@@ -484,6 +505,7 @@
 
         <div style="margin-top:20px; padding-top:20px; border-top:1px dashed var(--border-color);">
             <button class="btn btn-outline" onclick="exportDataMobileSafe()">📥 Export Backup (JSON)</button>
+            <button class="btn btn-outline" onclick="exportDataCSV()" style="margin-top:10px;">📄 Export Backup (CSV)</button>
             <button class="btn btn-danger" onclick="deleteAllLogs()" style="margin-top:10px;">🚨 Wipe All Data</button>
         </div>
         <div class="spacer-bottom"></div>
@@ -531,22 +553,106 @@
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
     
     <script>
-        // --- APP STATE & INITIALIZATION ---
-        let fieldLogs = JSON.parse(localStorage.getItem('pappy_squatch_logs')) || [];
-        let needsSave = false;
-        fieldLogs = fieldLogs.map(log => {
-            if (!log.id) { log.id = Date.now() + Math.floor(Math.random() * 1000); needsSave = true; }
-            return log;
-        });
-        if (needsSave) localStorage.setItem('pappy_squatch_logs', JSON.stringify(fieldLogs));
+        // ============================================================
+        // INDEXEDDB STORAGE ("psrg-logger" / "logs", keyPath "id")
+        // Photos and audio are stored as Blobs, not base64 strings,
+        // so the ~5 MB localStorage quota can no longer eat logs.
+        // The dark/light theme preference stays in localStorage.
+        // ============================================================
+        const DB_NAME = 'psrg-logger';
+        const DB_VERSION = 1;
+        const STORE_NAME = 'logs';
+        const LS_LOGS_KEY = 'pappy_squatch_logs';
+        const LS_MIGRATED_KEY = 'pappy_squatch_logs_migrated';
 
-        window.addEventListener('DOMContentLoaded', () => {
+        let db = null;
+        let fieldLogs = [];
+
+        function openDB() {
+            return new Promise((resolve, reject) => {
+                if (!('indexedDB' in window)) return reject(new Error('IndexedDB not supported'));
+                const req = indexedDB.open(DB_NAME, DB_VERSION);
+                req.onupgradeneeded = () => {
+                    if (!req.result.objectStoreNames.contains(STORE_NAME)) {
+                        req.result.createObjectStore(STORE_NAME, { keyPath: 'id' });
+                    }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        function idbStore(mode) {
+            return db.transaction(STORE_NAME, mode).objectStore(STORE_NAME);
+        }
+
+        function idbRequest(req) {
+            return new Promise((resolve, reject) => {
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function idbGetAll() {
+            if (!db) return fieldLogs;
+            return (await idbRequest(idbStore('readonly').getAll())) || [];
+        }
+
+        async function idbPut(log) {
+            if (!db) return;
+            await idbRequest(idbStore('readwrite').put(log));
+        }
+
+        async function idbDelete(id) {
+            if (!db) return;
+            await idbRequest(idbStore('readwrite').delete(id));
+        }
+
+        async function idbClear() {
+            if (!db) return;
+            await idbRequest(idbStore('readwrite').clear());
+        }
+
+        // One-time migration: old localStorage logs -> IndexedDB.
+        // Old photoData (base64 data URL) is converted to a Blob.
+        // Runs once; the flag below stops it ever re-running.
+        async function migrateFromLocalStorage() {
+            if (localStorage.getItem(LS_MIGRATED_KEY)) return;
+            let oldLogs = [];
+            try { oldLogs = JSON.parse(localStorage.getItem(LS_LOGS_KEY)) || []; } catch (e) { oldLogs = []; }
+            for (const log of oldLogs) {
+                if (!log.id) log.id = Date.now() + Math.floor(Math.random() * 1000);
+                if (log.photoData && typeof log.photoData === 'string' && log.photoData.indexOf('data:') === 0) {
+                    try {
+                        log.photoBlob = await (await fetch(log.photoData)).blob();
+                    } catch (e) { console.log('Photo migration failed for log', log.id); }
+                    delete log.photoData;
+                }
+                try { await idbPut(log); } catch (e) { console.log('Migration put failed', e); }
+            }
+            localStorage.setItem(LS_MIGRATED_KEY, '1');
+            localStorage.removeItem(LS_LOGS_KEY);
+        }
+
+        // --- APP STATE & INITIALIZATION ---
+        let editingId = null;
+
+        window.addEventListener('DOMContentLoaded', async () => {
             if (localStorage.getItem('pappy_squatch_theme') === 'dark') {
                 document.documentElement.setAttribute('data-theme', 'dark');
                 document.getElementById('themeIcon').textContent = '☀️';
             }
             setNow();
+            try {
+                db = await openDB();
+                await migrateFromLocalStorage();
+                fieldLogs = await idbGetAll();
+            } catch (err) {
+                console.log('IndexedDB unavailable, using in-memory logs only.', err);
+            }
             renderLogs();
+            initAudioSection();
+            registerServiceWorker();
         });
 
         // --- NAVIGATION TABS ---
@@ -616,6 +722,18 @@
             cancelBtn.addEventListener('click', handleCancel);
         }
 
+        // --- OBJECT URL MANAGEMENT (photos/audio rendered from Blobs) ---
+        let activeMediaUrls = [];
+        function makeMediaUrl(blob) {
+            const url = URL.createObjectURL(blob);
+            activeMediaUrls.push(url);
+            return url;
+        }
+        function revokeMediaUrls() {
+            activeMediaUrls.forEach(u => { try { URL.revokeObjectURL(u); } catch (e) {} });
+            activeMediaUrls = [];
+        }
+
         // --- SENSORS & GPS ---
         let sensorsActive = false;
         const headingInput = document.getElementById('heading');
@@ -663,7 +781,8 @@
             sensorBtn.classList.add("btn-danger");
             headingInput.classList.add("live-sensor-active");
             slopeInput.classList.add("live-sensor-active");
-            headingInput.value = "---"; slopeInput.value = "---";
+            // Number inputs reject "---"; leave them empty until the sensor reports.
+            headingInput.value = ''; slopeInput.value = '';
         }
 
         window.getGPSLocation = function() {
@@ -687,8 +806,10 @@
             );
         };
 
-        // --- PHOTO CAPTURE ---
-        let pendingPhotoData = null;
+        // --- PHOTO CAPTURE (stored as a Blob, not a base64 string) ---
+        let pendingPhotoBlob = null;
+        let photoPreviewUrl = null;
+        let photoRemoved = false;
         document.getElementById('photoInput').addEventListener('change', function(e) {
             const file = e.target.files[0];
             if (!file) return;
@@ -700,11 +821,16 @@
                     if (w > max || h > max) { if (w > h) { h = Math.round(h*max/w); w = max; } else { w = Math.round(w*max/h); h = max; } }
                     const canvas = document.createElement('canvas'); canvas.width = w; canvas.height = h;
                     canvas.getContext('2d').drawImage(img, 0, 0, w, h);
-                    pendingPhotoData = canvas.toDataURL('image/jpeg', 0.7);
-                    
-                    document.getElementById('photoPreview').src = pendingPhotoData;
-                    document.getElementById('photoDropArea').style.display = 'none';
-                    document.getElementById('photoPreviewWrap').style.display = 'block';
+                    canvas.toBlob(function(blob) {
+                        if (!blob) return;
+                        pendingPhotoBlob = blob;
+                        photoRemoved = false;
+                        if (photoPreviewUrl) URL.revokeObjectURL(photoPreviewUrl);
+                        photoPreviewUrl = URL.createObjectURL(blob);
+                        document.getElementById('photoPreview').src = photoPreviewUrl;
+                        document.getElementById('photoDropArea').style.display = 'none';
+                        document.getElementById('photoPreviewWrap').style.display = 'block';
+                    }, 'image/jpeg', 0.7);
                 };
                 img.src = evt.target.result;
             };
@@ -712,22 +838,134 @@
         });
 
         document.getElementById('removePhotoBtn').addEventListener('click', function() {
-            pendingPhotoData = null;
+            pendingPhotoBlob = null;
+            photoRemoved = true;
+            if (photoPreviewUrl) { URL.revokeObjectURL(photoPreviewUrl); photoPreviewUrl = null; }
             document.getElementById('photoInput').value = '';
             document.getElementById('photoPreviewWrap').style.display = 'none';
             document.getElementById('photoDropArea').style.display = 'block';
         });
 
-        // --- FORM SUBMIT & SAVE ---
-        document.getElementById('telemetryForm').addEventListener('submit', function(e) {
+        // --- AUDIO RECORDING (MediaRecorder, stored as a Blob) ---
+        let mediaRecorder = null;
+        let audioChunks = [];
+        let pendingAudioBlob = null;
+        let pendingAudioType = '';
+        let audioRemoved = false;
+        let audioPreviewUrl = null;
+        let recTimerInterval = null;
+        let recStartTime = 0;
+
+        // iOS Safari records audio/mp4; other browsers prefer webm.
+        function pickAudioMimeType() {
+            const candidates = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg'];
+            for (const t of candidates) {
+                try { if (MediaRecorder.isTypeSupported(t)) return t; } catch (e) {}
+            }
+            return '';
+        }
+
+        function initAudioSection() {
+            const section = document.getElementById('audioSection');
+            if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                // No recorder on this device/browser: hide the whole section.
+                section.style.display = 'none';
+                return;
+            }
+            document.getElementById('recordBtn').addEventListener('click', startRecording);
+            document.getElementById('stopRecordBtn').addEventListener('click', stopRecording);
+            document.getElementById('removeAudioBtn').addEventListener('click', function() {
+                pendingAudioBlob = null;
+                pendingAudioType = '';
+                audioRemoved = true;
+                clearAudioPreview();
+            });
+        }
+
+        function clearAudioPreview() {
+            if (audioPreviewUrl) { URL.revokeObjectURL(audioPreviewUrl); audioPreviewUrl = null; }
+            const el = document.getElementById('audioPreview');
+            el.removeAttribute('src');
+            el.load();
+            document.getElementById('audioPreviewWrap').classList.add('hidden');
+        }
+
+        function showAudioPreview(blob) {
+            if (audioPreviewUrl) URL.revokeObjectURL(audioPreviewUrl);
+            audioPreviewUrl = URL.createObjectURL(blob);
+            document.getElementById('audioPreview').src = audioPreviewUrl;
+            document.getElementById('audioPreviewWrap').classList.remove('hidden');
+        }
+
+        function formatRecTime(ms) {
+            const s = Math.floor(ms / 1000);
+            return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+        }
+
+        async function startRecording() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                audioChunks = [];
+                const mimeType = pickAudioMimeType();
+                mediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+                mediaRecorder.ondataavailable = (e) => { if (e.data && e.data.size) audioChunks.push(e.data); };
+                mediaRecorder.onstop = () => {
+                    stream.getTracks().forEach(t => t.stop());
+                    clearInterval(recTimerInterval);
+                    document.getElementById('recordBtn').classList.remove('hidden');
+                    document.getElementById('stopRecordBtn').classList.add('hidden');
+                    if (audioChunks.length) {
+                        pendingAudioBlob = new Blob(audioChunks, { type: mediaRecorder.mimeType || '' });
+                        pendingAudioType = mediaRecorder.mimeType || '';
+                        audioRemoved = false;
+                        showAudioPreview(pendingAudioBlob);
+                    }
+                    mediaRecorder = null;
+                };
+                mediaRecorder.start();
+                recStartTime = Date.now();
+                document.getElementById('recTimer').textContent = '0:00';
+                recTimerInterval = setInterval(() => {
+                    document.getElementById('recTimer').textContent = formatRecTime(Date.now() - recStartTime);
+                }, 500);
+                document.getElementById('recordBtn').classList.add('hidden');
+                document.getElementById('stopRecordBtn').classList.remove('hidden');
+            } catch (err) {
+                alert('Microphone unavailable: ' + (err && err.message ? err.message : err));
+            }
+        }
+
+        function stopRecording() {
+            if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+        }
+
+        // --- CASE ID AUTO-FILL ---
+        // When an investigator is picked and the Case ID field is empty,
+        // fill the next number for that investigator (highest + 1, 3 digits).
+        document.getElementById('caseCategory').addEventListener('change', function() {
+            const caseIdInput = document.getElementById('caseId');
+            if (caseIdInput.value.trim() !== '') return;
+            const inv = this.value;
+            if (!inv) return;
+            let maxNum = 0;
+            fieldLogs.forEach(log => {
+                const m = String(log.caseNumber || '').match(/^PS-([^-]+)-(\d+)$/);
+                if (m && m[1] === inv) maxNum = Math.max(maxNum, parseInt(m[2], 10));
+            });
+            caseIdInput.value = String(maxNum + 1).padStart(3, '0');
+        });
+
+        // --- FORM SUBMIT & SAVE (new log, or update when editing) ---
+        document.getElementById('telemetryForm').addEventListener('submit', async function(e) {
             e.preventDefault();
             try {
                 if (sensorsActive) toggleSensors();
 
                 const fullCaseNumber = `PS-${document.getElementById('caseCategory').value}-${document.getElementById('caseId').value.trim()}`;
+                const oldLog = editingId !== null ? fieldLogs.find(l => Number(l.id) === Number(editingId)) : null;
 
-                fieldLogs.push({
-                    id: Date.now(),
+                const record = {
+                    id: editingId !== null ? editingId : Date.now(),
                     caseNumber: fullCaseNumber,
                     dateTime: document.getElementById('dateTime').value,
                     location: document.getElementById('location').value.trim() || 'Unknown Sector',
@@ -739,34 +977,131 @@
                     slope: document.getElementById('slope').value,
                     temperature: document.getElementById('temperature').value,
                     weather: document.getElementById('weather').value,
-                    notes: document.getElementById('notes').value.trim(),
-                    photoData: pendingPhotoData
-                });
-                
-                localStorage.setItem('pappy_squatch_logs', JSON.stringify(fieldLogs));
-                
-                // Reset Form
-                this.reset();
-                setNow();
-                pendingPhotoData = null;
-                document.getElementById('photoPreviewWrap').style.display = 'none';
-                document.getElementById('photoDropArea').style.display = 'block';
-                
+                    notes: document.getElementById('notes').value.trim()
+                };
+
+                // Photo: new capture wins; otherwise keep the existing one
+                // (unless the user removed it while editing).
+                if (pendingPhotoBlob) {
+                    record.photoBlob = pendingPhotoBlob;
+                } else if (oldLog && oldLog.photoBlob && !photoRemoved) {
+                    record.photoBlob = oldLog.photoBlob;
+                }
+
+                // Audio: a fresh recording wins; otherwise keep the existing
+                // one (unless the user removed it while editing).
+                if (pendingAudioBlob) {
+                    record.audioBlob = pendingAudioBlob;
+                    record.audioType = pendingAudioType;
+                } else if (oldLog && oldLog.audioBlob && !audioRemoved) {
+                    record.audioBlob = oldLog.audioBlob;
+                    record.audioType = oldLog.audioType || '';
+                }
+
+                if (editingId !== null) {
+                    const idx = fieldLogs.findIndex(l => Number(l.id) === Number(editingId));
+                    if (idx >= 0) fieldLogs[idx] = record; else fieldLogs.push(record);
+                } else {
+                    fieldLogs.push(record);
+                }
+                await idbPut(record);
+
+                resetFormState();
                 renderLogs();
                 switchTab('archive'); // Jump to archive tab on save
-                
+
             } catch (err) { alert("Save error (Storage might be full)."); }
         });
+
+        function resetFormState() {
+            editingId = null;
+            document.getElementById('telemetryForm').reset();
+            setNow();
+            document.getElementById('submitBtn').textContent = '💾 Save Case Record';
+            pendingPhotoBlob = null;
+            photoRemoved = false;
+            if (photoPreviewUrl) { URL.revokeObjectURL(photoPreviewUrl); photoPreviewUrl = null; }
+            document.getElementById('photoPreviewWrap').style.display = 'none';
+            document.getElementById('photoDropArea').style.display = 'block';
+            pendingAudioBlob = null;
+            pendingAudioType = '';
+            audioRemoved = false;
+            clearAudioPreview();
+        }
+
+        // --- EDIT A LOG ---
+        // Loads the entry back into the form (all fields, photo, audio)
+        // and saves it as an update to the same id, not a new entry.
+        function setInvestigatorValue(val) {
+            const sel = document.getElementById('caseCategory');
+            if (!val) { sel.value = ''; return; }
+            if (![...sel.options].some(o => o.value === val)) {
+                // Old saved case numbers are plain strings and may hold a
+                // value the dropdown no longer lists (e.g. "Chloë").
+                // Keep it selectable so the edit doesn't lose it.
+                const opt = document.createElement('option');
+                opt.value = val; opt.textContent = val;
+                sel.appendChild(opt);
+            }
+            sel.value = val;
+        }
+
+        window.editLog = function(logId) {
+            const log = fieldLogs.find(l => Number(l.id) === Number(logId));
+            if (!log) return;
+            editingId = log.id;
+
+            const parts = String(log.caseNumber || '').split('-');
+            setInvestigatorValue(parts.length >= 2 ? parts[1] : '');
+            document.getElementById('caseId').value = parts.length >= 3 ? parts.slice(2).join('-') : '';
+            document.getElementById('dateTime').value = log.dateTime || '';
+            document.getElementById('location').value = log.location === 'Unknown Sector' ? '' : (log.location || '');
+            document.getElementById('evidenceType').value = log.evidenceType || 'General Observation';
+            document.getElementById('confidence').value = log.confidence || 'Moderate';
+            document.getElementById('coordinates').value = log.coordinates || '';
+            document.getElementById('elevation').value = log.elevation || '';
+            document.getElementById('heading').value = log.heading || '';
+            document.getElementById('slope').value = log.slope || '';
+            document.getElementById('temperature').value = log.temperature || '';
+            document.getElementById('weather').value = log.weather || 'Clear';
+            document.getElementById('notes').value = log.notes || '';
+
+            pendingPhotoBlob = null;
+            photoRemoved = false;
+            if (photoPreviewUrl) { URL.revokeObjectURL(photoPreviewUrl); photoPreviewUrl = null; }
+            if (log.photoBlob) {
+                photoPreviewUrl = URL.createObjectURL(log.photoBlob);
+                document.getElementById('photoPreview').src = photoPreviewUrl;
+                document.getElementById('photoDropArea').style.display = 'none';
+                document.getElementById('photoPreviewWrap').style.display = 'block';
+            } else {
+                document.getElementById('photoPreviewWrap').style.display = 'none';
+                document.getElementById('photoDropArea').style.display = 'block';
+            }
+
+            pendingAudioBlob = null;
+            pendingAudioType = '';
+            audioRemoved = false;
+            clearAudioPreview();
+            if (log.audioBlob) showAudioPreview(log.audioBlob);
+
+            document.getElementById('submitBtn').textContent = '💾 Update Case Record';
+            switchTab('form');
+            document.getElementById('tab-form').scrollTop = 0;
+        };
 
         // --- RENDER & MAP LOGIC ---
         function renderLogs() {
             const container = document.getElementById('logContainer');
             container.innerHTML = '';
+            revokeMediaUrls();
             if (markersLayer && typeof L !== 'undefined') markersLayer.clearLayers();
             let validCoords = [];
 
             [...fieldLogs].reverse().forEach((log) => {
                 let mapBtnHTML = '';
+                const photoUrl = log.photoBlob ? makeMediaUrl(log.photoBlob) : null;
+                const audioUrl = log.audioBlob ? makeMediaUrl(log.audioBlob) : null;
 
                 if (log.coordinates && log.coordinates.includes(',')) {
                     const [lat, lon] = log.coordinates.split(',').map(parseFloat);
@@ -782,17 +1117,17 @@
                         // Add Pin to in-app Map
                         if (markersLayer) {
                             let mOpts = {}; let tOffset = [0, -25];
-                            if (log.photoData) {
+                            if (photoUrl) {
                                 mOpts.icon = L.divIcon({
                                     className: 'custom-photo-pin',
-                                    html: `<div class="photo-pin-inner"><img src="${log.photoData}"></div>`,
+                                    html: `<div class="photo-pin-inner"><img src="${photoUrl}"></div>`,
                                     iconSize: [44, 44], iconAnchor: [22, 52], popupAnchor: [0, -52]
                                 });
                                 tOffset = [0, -56];
                             }
                             const marker = L.marker([lat, lon], mOpts);
                             marker.bindTooltip(escapeHtml(log.caseNumber), { permanent: true, direction: 'top', offset: tOffset, className: 'map-pin-label' });
-                            const pImg = log.photoData ? `<img src="${log.photoData}" style="width:100%; border-radius:6px; margin-top:5px;">` : '';
+                            const pImg = photoUrl ? `<img src="${photoUrl}" style="width:100%; border-radius:6px; margin-top:5px;">` : '';
                             marker.bindPopup(`<b>${escapeHtml(log.caseNumber)}</b><br>${escapeHtml(log.evidenceType)}${pImg}`);
                             markersLayer.addLayer(marker);
                             validCoords.push([lat, lon]);
@@ -800,7 +1135,8 @@
                     }
                 }
 
-                const photoEl = log.photoData ? `<img src="${log.photoData}" style="width:100%; border-radius:8px; margin-bottom:10px;">` : '';
+                const photoEl = photoUrl ? `<img src="${photoUrl}" style="width:100%; border-radius:8px; margin-bottom:10px;">` : '';
+                const audioEl = audioUrl ? `<div class="log-audio"><audio controls src="${audioUrl}"></audio></div>` : '';
 
                 container.innerHTML += `
                     <div class="log-entry">
@@ -819,9 +1155,11 @@
 
                         ${log.notes ? `<div class="log-notes">"${escapeHtml(log.notes)}"</div>` : ''}
                         ${photoEl}
+                        ${audioEl}
                         
                         <div class="log-actions">
                             ${mapBtnHTML}
+                            <button type="button" class="btn-sm-edit" onclick="editLog(${log.id})">✏️ Edit</button>
                             <button type="button" class="btn-sm-delete" onclick="deleteLog(${log.id})">🗑️ Delete</button>
                         </div>
                     </div>
@@ -835,18 +1173,19 @@
 
         // --- DELETION ---
         window.deleteLog = function(logId) {
-            showConfirm('Delete this case? This cannot be undone.', function() {
+            showConfirm('Delete this case? This cannot be undone.', async function() {
+                const target = fieldLogs.find(log => Number(log.id) === Number(logId));
                 fieldLogs = fieldLogs.filter(log => Number(log.id) !== Number(logId));
-                localStorage.setItem('pappy_squatch_logs', JSON.stringify(fieldLogs));
+                if (target) await idbDelete(target.id);
                 renderLogs();
             });
         };
 
         window.deleteAllLogs = function() {
             if (fieldLogs.length === 0) return alert("Archive empty.");
-            showConfirm('🚨 Wipe ALL logs? This cannot be undone.', function() {
+            showConfirm('🚨 Wipe ALL logs? This cannot be undone.', async function() {
                 fieldLogs = [];
-                localStorage.setItem('pappy_squatch_logs', JSON.stringify([]));
+                await idbClear();
                 renderLogs();
             });
         };
@@ -859,17 +1198,72 @@
             });
         });
 
-        window.exportDataMobileSafe = function() {
-            if (fieldLogs.length === 0) return alert('No logs.');
-            const blob = new Blob([JSON.stringify(fieldLogs, null, 2)], { type: "application/json" });
+        function blobToDataUrl(blob) {
+            return new Promise((resolve, reject) => {
+                const r = new FileReader();
+                r.onload = () => resolve(r.result);
+                r.onerror = reject;
+                r.readAsDataURL(blob);
+            });
+        }
+
+        function downloadBlob(blob, filename) {
             const a = document.createElement('a'); a.style.display = 'none';
             a.href = URL.createObjectURL(blob);
-            a.download = `SquatchLogs_${new Date().toISOString().slice(0,10)}.json`;
+            a.download = filename;
             document.body.appendChild(a); a.click();
             setTimeout(() => { document.body.removeChild(a); window.URL.revokeObjectURL(a.href); }, 100);
+        }
+
+        window.exportDataMobileSafe = async function() {
+            if (fieldLogs.length === 0) return alert('No logs.');
+            // Blobs don't survive JSON.stringify, so convert media to data
+            // URLs for the backup file (the live store keeps the Blobs).
+            const serialized = [];
+            for (const log of fieldLogs) {
+                const copy = Object.assign({}, log);
+                if (log.photoBlob) { copy.photoData = await blobToDataUrl(log.photoBlob); delete copy.photoBlob; }
+                if (log.audioBlob) { copy.audioData = await blobToDataUrl(log.audioBlob); copy.audioType = log.audioType || ''; delete copy.audioBlob; }
+                serialized.push(copy);
+            }
+            downloadBlob(
+                new Blob([JSON.stringify(serialized, null, 2)], { type: "application/json" }),
+                `SquatchLogs_${new Date().toISOString().slice(0,10)}.json`
+            );
         };
+
+        function investigatorFromCaseNumber(caseNumber) {
+            const parts = String(caseNumber || '').split('-');
+            return parts.length >= 2 ? parts[1] : '';
+        }
+
+        function csvEscape(value) {
+            if (value === null || value === undefined) return '';
+            const s = String(value);
+            return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+        }
+
+        window.exportDataCSV = function() {
+            if (fieldLogs.length === 0) return alert('No logs.');
+            const columns = ['caseNumber', 'dateTime', 'investigator', 'location', 'evidenceType', 'confidence', 'coordinates', 'elevation', 'heading', 'slope', 'temperature', 'weather', 'notes'];
+            const lines = fieldLogs.map(log => columns.map(col => {
+                const v = col === 'investigator' ? investigatorFromCaseNumber(log.caseNumber) : (log[col] != null ? log[col] : '');
+                return csvEscape(v);
+            }).join(','));
+            const csv = columns.join(',') + '\n' + lines.join('\n');
+            downloadBlob(
+                new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+                `SquatchLogs_${new Date().toISOString().slice(0,10)}.csv`
+            );
+        };
+
+        // --- OFFLINE APP SHELL ---
+        // Only register the service worker over http(s); file:// keeps working.
+        function registerServiceWorker() {
+            if ((location.protocol === 'http:' || location.protocol === 'https:') && 'serviceWorker' in navigator) {
+                navigator.serviceWorker.register('sw.js').catch(err => console.log('Service worker registration failed:', err));
+            }
+        }
     </script>
 </body>
 </html>
-
-
